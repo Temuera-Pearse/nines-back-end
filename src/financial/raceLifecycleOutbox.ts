@@ -4,6 +4,11 @@ import { getPool } from '../db/pool.js'
 import type { NinesRaceLifecycleEventV1 } from './raceLifecycleContract.js'
 import { NinesFinancialRaceLifecycleClientError,
   type NinesFinancialRaceLifecycleClient } from './NinesFinancialRaceLifecycleClient.js'
+import { revalidateLeadership } from '../leader/elector.js'
+import {
+  assertAuthoritativeFence,
+  recheckAuthoritativeFence,
+} from '../db/authorityFence.js'
 
 interface LifecycleOutboxRow extends QueryResultRow {
   lifecycle_event_id: string
@@ -30,6 +35,7 @@ export class PgRaceLifecycleOutboxRepository implements RaceLifecycleOutboxRepos
     const client = await getPool().connect()
     try {
       await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'claim race lifecycle delivery')
       const result = await client.query<LifecycleOutboxRow>(`
         select lifecycle_event_id, payload, payload_hash, attempt_count
         from race_lifecycle_outbox
@@ -47,12 +53,14 @@ export class PgRaceLifecycleOutboxRepository implements RaceLifecycleOutboxRepos
       `, [now])
       const row = result.rows[0]
       if (!row) {
+        await recheckAuthoritativeFence(client, fencingToken, 'claim race lifecycle delivery')
         await client.query('commit')
         return null
       }
       await client.query(`update race_lifecycle_outbox
         set locked_at=$2, attempt_count=attempt_count+1, updated_at=$2
         where lifecycle_event_id=$1`, [row.lifecycle_event_id, now])
+      await recheckAuthoritativeFence(client, fencingToken, 'claim race lifecycle delivery')
       await client.query('commit')
       return { event: row.payload, payloadHash: row.payload_hash,
         attemptCount: Number(row.attempt_count) + 1 }
@@ -63,23 +71,43 @@ export class PgRaceLifecycleOutboxRepository implements RaceLifecycleOutboxRepos
   }
 
   async delivered(eventId: string, payloadHash: string, now: Date): Promise<void> {
-    await getPool().query(`update race_lifecycle_outbox
-      set delivered_at=$3, locked_at=null, last_error=null, updated_at=$3
-      where lifecycle_event_id=$1 and payload_hash=$2 and terminal_at is null`,
-    [eventId, payloadHash, now])
+    const client = await getPool().connect()
+    try {
+      await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'commit race lifecycle delivery')
+      await client.query(`update race_lifecycle_outbox
+        set delivered_at=$3, locked_at=null, last_error=null, updated_at=$3
+        where lifecycle_event_id=$1 and payload_hash=$2 and terminal_at is null`,
+      [eventId, payloadHash, now])
+      await recheckAuthoritativeFence(client, fencingToken, 'commit race lifecycle delivery')
+      await client.query('commit')
+    } catch (error) {
+      await client.query('rollback').catch(() => {})
+      throw error
+    } finally { client.release() }
   }
 
   async failed(eventId: string, payloadHash: string, now: Date, error: string,
     retryable: boolean, attemptCount: number): Promise<void> {
     const delayMs = Math.min(60_000, 500 * (2 ** Math.min(attemptCount - 1, 7)))
-    await getPool().query(`update race_lifecycle_outbox
-      set locked_at=null, last_error=$4,
-          terminal_at=case when $5::boolean then null::timestamptz else $3::timestamptz end,
-          available_at=case when $5::boolean then $3::timestamptz + ($6::text || ' milliseconds')::interval
-                            else available_at end,
-          updated_at=$3
-      where lifecycle_event_id=$1 and payload_hash=$2 and delivered_at is null`,
-    [eventId, payloadHash, now, error.slice(0, 2_000), retryable, delayMs])
+    const client = await getPool().connect()
+    try {
+      await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'record race lifecycle delivery failure')
+      await client.query(`update race_lifecycle_outbox
+        set locked_at=null, last_error=$4,
+            terminal_at=case when $5::boolean then null::timestamptz else $3::timestamptz end,
+            available_at=case when $5::boolean then $3::timestamptz + ($6::text || ' milliseconds')::interval
+                              else available_at end,
+            updated_at=$3
+        where lifecycle_event_id=$1 and payload_hash=$2 and delivered_at is null`,
+      [eventId, payloadHash, now, error.slice(0, 2_000), retryable, delayMs])
+      await recheckAuthoritativeFence(client, fencingToken, 'record race lifecycle delivery failure')
+      await client.query('commit')
+    } catch (nextError) {
+      await client.query('rollback').catch(() => {})
+      throw nextError
+    } finally { client.release() }
   }
 }
 
@@ -92,20 +120,43 @@ export class RaceLifecycleDeliveryWorker {
     private readonly client: Pick<NinesFinancialRaceLifecycleClient, 'deliver'>,
     private readonly pollIntervalMs: number,
     private readonly clock: () => Date = () => new Date(),
+    private readonly health: Readonly<{
+      delivered?: () => void
+      failed?: (error: unknown) => void
+      storageAvailable?: () => void
+      storageFailed?: (error: unknown) => void
+    }> = {},
   ) {}
 
   async runOnce(): Promise<boolean> {
-    const claimed = await this.repository.claim(this.clock())
+    let claimed: ClaimedRaceLifecycleEvent | null
+    try {
+      await revalidateLeadership('claim race lifecycle delivery')
+      claimed = await this.repository.claim(this.clock())
+      this.health.storageAvailable?.()
+    } catch (error) {
+      this.health.storageFailed?.(error)
+      throw error
+    }
     if (!claimed) return false
     try {
+      await revalidateLeadership('deliver race lifecycle event')
       await this.client.deliver(claimed.event)
+      await revalidateLeadership('commit race lifecycle delivery')
       await this.repository.delivered(claimed.event.lifecycleEventId, claimed.payloadHash, this.clock())
+      this.health.delivered?.()
     } catch (error) {
+      this.health.failed?.(error)
       const retryable = error instanceof NinesFinancialRaceLifecycleClientError
         ? error.retryable : true
       const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-      await this.repository.failed(claimed.event.lifecycleEventId, claimed.payloadHash,
-        this.clock(), message, retryable, claimed.attemptCount)
+      try {
+        await revalidateLeadership('record race lifecycle delivery failure')
+        await this.repository.failed(claimed.event.lifecycleEventId, claimed.payloadHash,
+          this.clock(), message, retryable, claimed.attemptCount)
+      } catch {
+        // A new leader will recover the still-locked row after its lock timeout.
+      }
     }
     return true
   }

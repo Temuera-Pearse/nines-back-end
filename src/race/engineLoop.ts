@@ -5,6 +5,8 @@ import { RaceState } from './raceState.js'
 import { logEvent } from '../utils/logEvent.js'
 import { engineMetrics } from '../metrics/engineMetrics.js'
 import { recordEngineError } from '../observability/raceAuthoritySignals.js'
+import { requireLeadership } from '../leader/elector.js'
+import { assertEconomicOperationReady } from '../runtime/economicOperatingProfile.js'
 
 // Timing constants (20Hz loop)
 export const TICK_RATE = 20
@@ -62,6 +64,8 @@ function loop() {
   const pre = RaceState.getPrecomputedRace()
   if (sm.is('race_running') && pre?.startTime) {
     try {
+      requireLeadership('authoritative race tick')
+      assertEconomicOperationReady('authoritative race tick')
       // Stream by authoritative tick index
       streamPrecomputedTickAt(tickCount)
     } catch (e: any) {

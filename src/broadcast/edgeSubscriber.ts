@@ -19,6 +19,7 @@ export async function startEdgeSubscriber(): Promise<void> {
       RaceWebSocketServer.broadcast(
         obj,
         typeof obj?.raceRef === 'string' ? obj.raceRef : undefined,
+        'edge',
       )
     } catch {
       // ignore

@@ -1,13 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { activeRaces } from './activeRaceMemory.js'
 import { RaceState } from './raceState.js'
-import { seedPrecomputedRace, startPrecomputedRace } from './raceEngine.js'
+import {
+  clearRecoveredRaceRuntime,
+  getPendingPrecomputedRace,
+  restoreRecoveredResultsRace,
+  seedPrecomputedRace,
+  startPrecomputedRace,
+} from './raceEngine.js'
 import { RaceStateMachine } from './stateMachine.js'
 
 describe('RaceStateMachine mid-cycle seeding', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     process.env.NODE_ENV = 'test'
+    clearRecoveredRaceRuntime()
     RaceState.setPrecomputedRace(null)
     RaceState.setCurrentRace(null)
     RaceState.clearCurrentSeed()
@@ -16,6 +23,7 @@ describe('RaceStateMachine mid-cycle seeding', () => {
   })
 
   afterEach(() => {
+    clearRecoveredRaceRuntime()
     RaceState.setPrecomputedRace(null)
     RaceState.setCurrentRace(null)
     RaceState.clearCurrentSeed()
@@ -39,7 +47,7 @@ describe('RaceStateMachine mid-cycle seeding', () => {
 
   it('recovers at race start when precomputed state is missing', async () => {
     vi.setSystemTime(new Date('2026-06-03T00:00:29.000Z'))
-    const stateMachine = new RaceStateMachine()
+    const stateMachine = RaceState.getStateMachine()
     await stateMachine.tick()
     RaceState.setPrecomputedRace(null)
     RaceState.clearCurrentSeed()
@@ -82,5 +90,44 @@ describe('RaceStateMachine mid-cycle seeding', () => {
     expect(runningSnapshots).toEqual([
       { raceId: seeded.raceId, isActive: true },
     ])
+  })
+
+  it('does not infer a running race from booting inside the race window', async () => {
+    vi.setSystemTime(new Date('2026-06-03T00:00:35.000Z'))
+    const stateMachine = new RaceStateMachine()
+
+    await stateMachine.tick()
+
+    expect(stateMachine.state).toBe('idle')
+    expect(RaceState.getCurrentRace()).toBeNull()
+    expect(RaceState.getPrecomputedRace()).toBeNull()
+  })
+
+  it('does not enter results before durable completion changes the phase', async () => {
+    vi.setSystemTime(new Date('2026-06-03T00:00:51.000Z'))
+    const stateMachine = new RaceStateMachine()
+    stateMachine.restoreForRecovery('race_running')
+
+    await stateMachine.tick()
+
+    expect(stateMachine.state).toBe('race_running')
+  })
+
+  it('does not reuse an archived recovered result as the next pending race', () => {
+    vi.setSystemTime(new Date('2026-06-03T00:00:01.000Z'))
+    RaceState.setCurrentSeed('released-recovered-result')
+    const recovered = seedPrecomputedRace()
+    restoreRecoveredResultsRace(
+      recovered,
+      new Date('2026-06-02T23:59:30.000Z'),
+      new Date('2026-06-02T23:59:50.000Z'),
+    )
+
+    // releaseRace() performs this process-local transition only after its
+    // guarded archival transaction commits.
+    RaceState.completeRace()
+
+    expect(RaceState.getPrecomputedRace()).toBeNull()
+    expect(getPendingPrecomputedRace()).toBeNull()
   })
 })

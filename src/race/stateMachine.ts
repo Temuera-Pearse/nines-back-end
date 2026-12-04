@@ -1,7 +1,13 @@
 import { EventEmitter } from 'events'
 import { RaceState } from './raceState.js'
 import { activeRaces, TICK_MS } from './activeRaceMemory.js'
-import { seedPrecomputedRace, startPrecomputedRace } from './raceEngine.js'
+import {
+  getPendingPrecomputedRace,
+  preparePrecomputedRaceForAnnouncement,
+  preparePrecomputedRaceForStart,
+  seedPrecomputedRace,
+  startPrecomputedRace,
+} from './raceEngine.js'
 import { randomBytes } from 'crypto'
 import { releaseRace } from './cleanup.js'
 
@@ -59,15 +65,25 @@ function nextSeedString(cycleId: number): string {
   return `cycle-${cycleId}-${nonce}`
 }
 
-function ensurePrecomputedRace(): void {
-  const existing = RaceState.getPrecomputedRace()
-  if (existing) return
+async function ensurePrecomputedRace() {
+  const existing =
+    RaceState.getPrecomputedRace() ?? getPendingPrecomputedRace()
+  if (existing) {
+    if (!RaceState.getCurrentSeed()) {
+      RaceState.setCurrentSeed(existing.config.seed)
+    }
+    await preparePrecomputedRaceForAnnouncement(existing)
+    RaceState.setPrecomputedRace(existing)
+    return existing
+  }
 
   const cycleId = RaceState.bumpCycle()
   const seedStr = nextSeedString(cycleId)
   RaceState.setCurrentSeed(seedStr)
   const seeded = seedPrecomputedRace()
+  await preparePrecomputedRaceForAnnouncement(seeded)
   RaceState.setPrecomputedRace(seeded)
+  return seeded
 }
 
 export class RaceStateMachine {
@@ -148,7 +164,7 @@ export class RaceStateMachine {
         // If something went wrong in the prior cycle and a race is still hanging around,
         // clear it first so we never repeat the exact same race over and over.
         const existing = RaceState.getPrecomputedRace()
-        if (existing?.raceId) {
+        if (existing?.raceId && existing.authoritativeFinish) {
           try {
             await releaseRace(existing.raceId)
           } catch {
@@ -158,7 +174,7 @@ export class RaceStateMachine {
           }
         }
 
-        ensurePrecomputedRace()
+        await ensurePrecomputedRace()
       } else {
         // Startup recovery may restore a completed result after the :00
         // boundary. Archive it on the next idle tick, but never clear it until
@@ -170,8 +186,10 @@ export class RaceStateMachine {
           } catch {
             return
           }
-          ensurePrecomputedRace()
         }
+        // Open delivery may have been unavailable on the preceding second.
+        // Retry the same durable race identity throughout idle; never reseed it.
+        await ensurePrecomputedRace()
       }
 
       if (this.state !== 'idle' && this.currentSecond <= SECS.idleEnd) {
@@ -184,7 +202,7 @@ export class RaceStateMachine {
       }
     } else if (this.inRange(SECS.countdownStart, SECS.countdownEnd)) {
       // Safety: if booted mid-cycle and no precomputed race exists yet, seed now.
-      ensurePrecomputedRace()
+      await ensurePrecomputedRace()
       if (this.state !== 'countdown') this.transition('countdown')
       // Countdown emits 3→2→1 for front-end convenience
       const tMinus = SECS.raceStart - this.currentSecond
@@ -198,25 +216,17 @@ export class RaceStateMachine {
         this.transition('race_starting')
       }
     } else if (this.inRange(SECS.raceStart, SECS.raceEnd)) {
-      // Start race exactly at 30s using the precomputed data
-      if (
-        this.currentSecond === SECS.raceStart &&
-        this.state === 'race_starting'
-      ) {
-        ensurePrecomputedRace()
-        startPrecomputedRace()
-      }
-      // Enter race_running right after race_starting boundary
+      // A delivery delay can carry us beyond :30. Remain race_starting and
+      // retry until Financial has durably acknowledged betting closure.
       if (this.state === 'race_starting') {
-        this.transition('race_running')
-      } else if (this.state !== 'race_running') {
-        // If externally set to race_running, keep consistent
-        this.state = 'race_running'
-        this.events.emit('state', {
-          phase: this.state,
-          second: this.currentSecond,
-        })
+        const race = await ensurePrecomputedRace()
+        const startTime = new Date()
+        await preparePrecomputedRaceForStart(race, startTime)
+        startPrecomputedRace(startTime)
       }
+      // Do not synthesize a running phase from wall-clock position alone. A
+      // normal start above or restart recovery must have installed active state.
+      if (this.state !== 'race_running') return
       // During race_running, emit per-second positions if available
       const pre = RaceState.getPrecomputedRace()
       if (pre?.raceId) {
@@ -253,6 +263,9 @@ export class RaceStateMachine {
         this.transition('race_finished')
       }
     } else if (this.inRange(SECS.finishedStart, SECS.finishedEnd)) {
+      // A race whose close delivery has not completed never becomes running or
+      // results-showing merely because wall-clock time crossed a phase boundary.
+      if (this.state === 'race_starting' || this.state === 'race_running') return
       if (this.state === 'race_finished') {
         // Immediately enter results_showing (guarded transition)
         this.transition('results_showing')

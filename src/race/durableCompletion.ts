@@ -1,6 +1,7 @@
 import type { MarkRaceFinishedInput } from '../db/types.js'
 import type { RaceRepository } from '../db/raceRepository.js'
 import { ImmutableResultEvidenceConflictError } from '../financial/raceResultOutbox.js'
+import { LeadershipLostError } from '../leader/elector.js'
 
 type CompletionRepository = Pick<RaceRepository, 'markRaceFinished'>
 
@@ -29,7 +30,8 @@ export async function persistAuthoritativeCompletion(
       await options.repository.markRaceFinished(options.input)
       return
     } catch (error) {
-      if (error instanceof ImmutableResultEvidenceConflictError) throw error
+      if (error instanceof ImmutableResultEvidenceConflictError ||
+          error instanceof LeadershipLostError) throw error
       if (attempt >= maxAttempts) throw error
       const delayMs = Math.min(5_000, 100 * (2 ** Math.min(attempt - 1, 6)))
       options.onRetry?.(error, attempt, delayMs)

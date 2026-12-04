@@ -7,6 +7,10 @@ import type {
   UpsertRaceArtifactInput,
 } from './types.js'
 import { isRaceDataPersistenceEnabled } from '../persistence/raceDataPersistencePolicy.js'
+import {
+  assertAuthoritativeFence,
+  recheckAuthoritativeFence,
+} from './authorityFence.js'
 
 type RaceArtifactRow = QueryResultRow & {
   id: number
@@ -52,8 +56,12 @@ export class PgRaceArtifactRepository implements RaceArtifactRepository {
     const pool = getOptionalPool()
     if (!pool || artifacts.length === 0) return
 
-    for (const artifact of artifacts) {
-      await pool.query(
+    const client = await pool.connect()
+    try {
+      await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'persist race artifacts')
+      for (const artifact of artifacts) {
+        await client.query(
         `
           insert into race_artifacts (
             race_id,
@@ -81,8 +89,14 @@ export class PgRaceArtifactRepository implements RaceArtifactRepository {
           artifact.byteSize ?? null,
           artifact.checksum ?? null,
         ],
-      )
-    }
+        )
+      }
+      await recheckAuthoritativeFence(client, fencingToken, 'persist race artifacts')
+      await client.query('commit')
+    } catch (error) {
+      await client.query('rollback').catch(() => {})
+      throw error
+    } finally { client.release() }
   }
 
   async findArtifact(

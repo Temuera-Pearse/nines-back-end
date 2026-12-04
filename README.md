@@ -34,13 +34,10 @@ Base URL: `http://localhost:3001`
 
 ## Internal Observe-Only Surface
 
-Mission Control uses a separate read-only race authority endpoint:
+Mission Control reaches race authority only through the trusted API BFF:
 
-- `GET /admin/health`
-- `GET /admin/race/overview`
+- `GET /internal/v1/admin/race/overview` (HMAC-authenticated `nines-api` only)
 - `GET /internal/race-authority/summary`
-- `GET /admin/race-data-persistence`
-- `POST /admin/race-data-persistence`
 
 These routes are not part of the public race surface. The internal summary route
 is hidden unless
@@ -49,21 +46,14 @@ is hidden unless
 send it as a bearer token. Local development may run without the token only when
 the route is explicitly env-enabled.
 
-`GET /admin/health` is a lightweight admin-compatible alias for `/health`. It
-does not require Postgres, persistence, or race artifact access.
-`GET /admin/race/overview` exposes the same sanitized race-authority read model
-as the internal summary endpoint through a browser-safe admin path. Local admin
-browser origins `http://localhost:5173`, `http://127.0.0.1:5173`,
-`http://localhost:5174`, and `http://127.0.0.1:5174` are allowed for these
-read-only admin endpoints by default. Add additional comma-separated origins
-with `NINES_ADMIN_CORS_ORIGINS`.
+Enable the BFF receiver with `NINES_API_ADMIN_BFF_ENABLED=1` and configure
+`NINES_API_AUTH_KEY_ID` plus `NINES_API_AUTH_HMAC_SECRET`. The former
+browser-facing `/admin/health` and `/admin/race/overview` aliases and their CORS
+policy have been removed.
 
-The race data persistence admin routes are read/write operational controls. In
-production, configure `NINES_RACE_DATA_PERSISTENCE_ADMIN_TOKEN`,
-`NINES_ADMIN_TOKEN`, or `NINES_INTERNAL_RACE_AUTHORITY_TOKEN` and send it as a
-bearer token. `POST /admin/race-data-persistence` accepts
-`{ "enabled": boolean, "reason": "optional text" }` and emits an audit log when
-the runtime setting changes.
+The former HTTP race-persistence policy control is no longer mounted. Economic
+mode remains governed by the fail-closed startup profile; this BFF adds no
+runtime mutation that could bypass AUD-005 durability requirements.
 
 Completed-race artifact endpoints remain available only after the active race is
 complete:
@@ -94,11 +84,12 @@ Persisted artifacts may still contain private deterministic audit data on disk o
 in object storage. Treat artifact storage as backend/internal infrastructure, not
 as a public bucket.
 
-For the public race-loop milestone, all race data persistence is disabled by
-default with `NINES_RACE_DATA_PERSISTENCE_ENABLED=false`. When disabled, the
-runtime does not write race summaries, ticks, timelines, precomputed paths, race
-metadata, local artifacts, or S3 artifacts. Enable the full race-data write path
-explicitly with `NINES_RACE_DATA_PERSISTENCE_ENABLED=true`; use
+The service has two explicit operating profiles. Normal (economic) mode fails
+startup unless durable race persistence, PostgreSQL, and Financial lifecycle /
+result delivery are all configured. It requires
+`NINES_RACE_DATA_PERSISTENCE_ENABLED=true`, `DATABASE_URL`, and
+`NINES_FINANCIAL_RACE_LIFECYCLE_ENABLED=true`; persistence cannot be disabled at
+runtime in this profile. Use
 `NINES_ARTIFACT_DRY_RUN=true` to report artifact write intent without writing
 artifact payloads. In-memory completed-race history is bounded by
 `NINES_RACE_HISTORY_LIMIT` (default `10`) so live memory does not grow
@@ -130,8 +121,15 @@ working. It deliberately disables normal-runtime write paths:
 - Local `data/races` summaries, ticks, timelines, precomputed paths, and
   `UNSAVED.flag` markers are not written.
 - S3 artifact writes are skipped.
-- Authenticated Financial wager submission is available as a library client,
-  but simulation mode does not invoke it automatically.
+- Financial lifecycle delivery and the player wager gateway must remain
+  disabled; startup rejects either capability in simulation mode.
+
+In economic mode a race is not announced until its seed and lifecycle outbox
+evidence commit and Financial acknowledges the open event. It is not started
+until Financial acknowledges betting closure and the running transition commits.
+Completion and result outbox evidence commit atomically, and archival waits for
+result acknowledgment. Dependency uncertainty pauses authoritative progression;
+the same durable identities are retried after recovery.
 
 On restart, simulation mode regenerates in-memory race state and lets the public
 race loop continue from memory. This mode is for demos and alpha public race-loop

@@ -18,6 +18,10 @@ import {
   ImmutableResultEvidenceConflictError,
   persistResultOutboxEvent,
 } from '../financial/raceResultOutbox.js'
+import {
+  assertAuthoritativeFence,
+  recheckAuthoritativeFence,
+} from './authorityFence.js'
 
 type RaceRow = QueryResultRow & {
   race_id: string
@@ -150,13 +154,14 @@ export class PgRaceRepository implements RaceRepository {
   async upsertSeededRace(input: UpsertSeededRaceInput): Promise<string | null> {
     if (!isRaceDataPersistenceEnabled()) return input.raceRef
     const pool = getOptionalPool()
-    if (!pool) return input.raceRef
+    if (!pool) throw new Error('Durable race seeding requires DATABASE_URL')
 
     let raceRef = input.raceRef
     for (let attempt = 0; attempt < 128; attempt++) {
       const client = await pool.connect()
       try {
         await client.query('begin')
+        const fencingToken = await assertAuthoritativeFence(client, 'persist seeded race')
         const result = await client.query<{ race_ref: string | null }>(
           `
         insert into races (
@@ -169,9 +174,10 @@ export class PgRaceRepository implements RaceRepository {
           config,
           events_count,
           persistence_status,
+          authority_fencing_token,
           created_at,
           updated_at
-        ) values ($1, $2, $3, 'seeded', $4, $5, $6::jsonb, $7, 'pending', now(), now())
+        ) values ($1, $2, $3, 'seeded', $4, $5, $6::jsonb, $7, 'pending', $8, now(), now())
         on conflict (race_id) do update
         set seed = excluded.seed,
             race_ref = coalesce(races.race_ref, excluded.race_ref),
@@ -179,6 +185,7 @@ export class PgRaceRepository implements RaceRepository {
             checksum = excluded.checksum,
             config = excluded.config,
             events_count = excluded.events_count,
+            authority_fencing_token = excluded.authority_fencing_token,
             updated_at = now()
         where races.lifecycle_status = 'seeded'
           and races.seed = excluded.seed
@@ -196,6 +203,7 @@ export class PgRaceRepository implements RaceRepository {
             input.checksum ?? null,
             JSON.stringify(input.config),
             input.eventsCount ?? 0,
+            fencingToken,
           ],
         )
         if (result.rowCount !== 1) {
@@ -210,6 +218,7 @@ export class PgRaceRepository implements RaceRepository {
             event.raceRef === storedRaceRef ? event :
               rebindRaceLifecycleEventRaceRef(event, storedRaceRef)))
         }
+        await recheckAuthoritativeFence(client, fencingToken, 'persist seeded race')
         await client.query('commit')
         return storedRaceRef
       } catch (error: any) {
@@ -230,26 +239,34 @@ export class PgRaceRepository implements RaceRepository {
   async markRaceStarted(raceId: string, actualStartTime: Date): Promise<void> {
     if (!isRaceDataPersistenceEnabled()) return
     const pool = getOptionalPool()
-    if (!pool) return
+    if (!pool) throw new Error('Durable race start requires DATABASE_URL')
 
-    const result = await pool.query(
-      `
+    const client = await pool.connect()
+    try {
+      await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'mark race started')
+      const result = await client.query(`
         update races
         set lifecycle_status = 'running',
             actual_start_time = coalesce(actual_start_time, $2),
+            authority_fencing_token = $3,
             updated_at = now()
         where race_id = $1
           and lifecycle_status in ('seeded', 'running')
           and (actual_start_time is null or actual_start_time = $2)
         returning race_id
-      `,
-      [raceId, actualStartTime],
-    )
-    if (result.rowCount !== 1) {
-      throw new InvalidRaceLifecycleTransitionError(
-        `Race ${raceId} cannot transition to running`,
-      )
-    }
+      `, [raceId, actualStartTime, fencingToken])
+      if (result.rowCount !== 1) {
+        throw new InvalidRaceLifecycleTransitionError(
+          `Race ${raceId} cannot transition to running`,
+        )
+      }
+      await recheckAuthoritativeFence(client, fencingToken, 'mark race started')
+      await client.query('commit')
+    } catch (error) {
+      await client.query('rollback').catch(() => {})
+      throw error
+    } finally { client.release() }
   }
 
   async markRaceFinished(input: MarkRaceFinishedInput): Promise<void> {
@@ -260,6 +277,7 @@ export class PgRaceRepository implements RaceRepository {
     const client = await pool.connect()
     try {
       await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'commit race result')
       const raceResult = await client.query<RaceRow>(`
         select * from races where race_id=$1 for update`, [input.raceId])
       const race = raceResult.rows[0]
@@ -308,6 +326,7 @@ export class PgRaceRepository implements RaceRepository {
               when persistence_status = 'unsaved' or $11 = 'unsaved' then 'unsaved'
               else 'pending'
             end,
+            authority_fencing_token = $12,
             updated_at = now()
         where race_id = $1
         returning race_id
@@ -324,10 +343,12 @@ export class PgRaceRepository implements RaceRepository {
         input.hasPrecomputedPaths,
         input.eventsCount,
         input.persistenceStatus,
+        fencingToken,
       ],
       )
       if (update.rowCount !== 1) throw new Error('Completed race was not found')
       if (resultEvent) await persistResultOutboxEvent(client, resultEvent)
+      await recheckAuthoritativeFence(client, fencingToken, 'commit race result')
       await client.query('commit')
     } catch (error: any) {
       await client.query('rollback').catch(() => {})
@@ -352,6 +373,7 @@ export class PgRaceRepository implements RaceRepository {
     const client = await pool.connect()
     try {
       await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'archive race')
       const selected = await client.query<RaceRow>(`
         select * from races where race_id=$1 for update`, [raceId])
       const race = selected.rows[0]
@@ -361,6 +383,7 @@ export class PgRaceRepository implements RaceRepository {
         )
       }
       if (race.lifecycle_status === 'archived') {
+        await recheckAuthoritativeFence(client, fencingToken, 'archive race')
         await client.query('commit')
         return
       }
@@ -391,19 +414,20 @@ export class PgRaceRepository implements RaceRepository {
 
       const update = await client.query(`
         update races
-        set lifecycle_status='archived',updated_at=now()
+        set lifecycle_status='archived',authority_fencing_token=$2,updated_at=now()
         where race_id=$1
           and lifecycle_status in ('finished','results_showing')
           and actual_end_time is not null
           and checksum is not null
           and winner_id is not null
           and jsonb_array_length(finish_order) > 0
-        returning race_id`, [raceId])
+        returning race_id`, [raceId, fencingToken])
       if (update.rowCount !== 1) {
         throw new InvalidRaceLifecycleTransitionError(
           `Race ${raceId} changed while archival was being committed`,
         )
       }
+      await recheckAuthoritativeFence(client, fencingToken, 'archive race')
       await client.query('commit')
     } catch (error) {
       await client.query('rollback').catch(() => {})
@@ -419,17 +443,25 @@ export class PgRaceRepository implements RaceRepository {
   ): Promise<void> {
     if (!isRaceDataPersistenceEnabled()) return
     const pool = getOptionalPool()
-    if (!pool) return
+    if (!pool) throw new Error('Durable race persistence status requires DATABASE_URL')
 
-    await pool.query(
-      `
+    const client = await pool.connect()
+    try {
+      await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'update race persistence status')
+      await client.query(`
         update races
         set persistence_status = $2,
+            authority_fencing_token = $3,
             updated_at = now()
         where race_id = $1
-      `,
-      [raceId, status],
-    )
+      `, [raceId, status, fencingToken])
+      await recheckAuthoritativeFence(client, fencingToken, 'update race persistence status')
+      await client.query('commit')
+    } catch (error) {
+      await client.query('rollback').catch(() => {})
+      throw error
+    } finally { client.release() }
   }
 
   async listUnresolvedRaces(): Promise<RecoverableRaceRecord[]> {

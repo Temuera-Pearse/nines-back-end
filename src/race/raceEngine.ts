@@ -50,6 +50,15 @@ import {
   nextRaceStartAt,
 } from '../financial/raceLifecycleFactory.js'
 import { persistAuthoritativeCompletion } from './durableCompletion.js'
+import { requireLeadership } from '../leader/elector.js'
+import {
+  assertEconomicOperationReady,
+  isEconomicModeActive,
+} from '../runtime/economicOperatingProfile.js'
+import {
+  assertRaceAnnouncementReady,
+  assertRaceStartReady,
+} from '../runtime/economicRaceReadiness.js'
 
 // Easing helpers for smooth curves
 const easeInQuad = (t: number) => t * t
@@ -74,6 +83,10 @@ let precomputed: PrecomputedRace | null = null
 let lastStreamedIndex: number | null = null
 let consecutiveTickFailures = 0
 const completionPromises = new Map<string, Promise<void>>()
+const seedPersistencePromises = new Map<string, Promise<void>>()
+const durablySeededRaceIds = new Set<string>()
+const announcedRaceIds = new Set<string>()
+const durablyStartedRaceIds = new Set<string>()
 const persistence = getRacePersistence()
 const raceRepository = getRaceRepository()
 const raceArtifactRepository = getRaceArtifactRepository()
@@ -189,6 +202,7 @@ export type ReconstructedRace = Readonly<{
 }>
 
 function announceWinnerDeclaredIfNeeded(currentTickIndex: number): void {
+  requireLeadership('publish winner declaration')
   if (!precomputed?.startTime || !currentRace?.isActive) return
 
   const winnerTickIndex = precomputed.finishTickIndex[precomputed.winnerId]
@@ -214,6 +228,8 @@ function announceWinnerDeclaredIfNeeded(currentTickIndex: number): void {
 }
 
 async function persistArtifactsAfterCompletion(pre: PrecomputedRace): Promise<void> {
+  requireLeadership('persist race artifacts')
+  assertEconomicOperationReady('persist race artifacts')
   const storagePolicy = getRaceArtifactStoragePolicy()
   if (!storagePolicy.persistArtifacts || storagePolicy.artifactDryRun ||
       !pre.finalHorseStateMatrix || !pre.eventTimeline || !pre.authoritativeFinish) return
@@ -269,6 +285,8 @@ async function persistArtifactsAfterCompletion(pre: PrecomputedRace): Promise<vo
 }
 
 async function persistCompletedRace(pre: PrecomputedRace): Promise<void> {
+  requireLeadership('commit race result')
+  assertEconomicOperationReady('commit race result')
   const storagePolicy = getRaceArtifactStoragePolicy()
   const eventsCount = pre.eventTimeline ? countTimelineEvents(pre.eventTimeline) : 0
   if (!pre.finalHorseStateMatrix || !pre.eventTimeline) persistence.markUnsaved(pre.raceId)
@@ -620,6 +638,8 @@ export type RaceIdentityFactories = Readonly<{
 export function seedPrecomputedRace(
   factories: RaceIdentityFactories = {},
 ): PrecomputedRace {
+  requireLeadership('seed race')
+  assertEconomicOperationReady('seed race')
   const baseSeedStr = RaceState.getCurrentSeed()
   if (!baseSeedStr) {
     throw new Error('Active cycle seed not set')
@@ -698,6 +718,8 @@ export function seedPrecomputedRace(
   })
 
   const announceRaceInfo = () => {
+    if (announcedRaceIds.has(raceId)) return
+    announcedRaceIds.add(raceId)
     RaceWebSocketServer.broadcast(
       {
         type: 'race:info',
@@ -729,7 +751,7 @@ export function seedPrecomputedRace(
     allocatedRace.bettingClosesAt = openLifecycleEvent.bettingClosesAt
   }
 
-  void raceRepository
+  const seedPersistence = raceRepository
     .upsertSeededRace({
       raceId,
       raceRef,
@@ -740,13 +762,16 @@ export function seedPrecomputedRace(
       eventsCount: seededRace.eventsCount,
       lifecycleEvents,
     })
-    .then((storedRaceRef) => {
+    .then(async (storedRaceRef) => {
+      if (isEconomicModeActive() && !storedRaceRef) {
+        throw new Error(`Durable seed persistence returned no race reference for ${raceId}`)
+      }
       if (storedRaceRef && storedRaceRef !== allocatedRace.raceRef) {
         // A cross-process database collision is still part of allocation. Update
         // the public identity before announcing it and rebind the checksum.
         allocatedRace.raceRef = storedRaceRef
         allocatedRace.checksum = computeRaceChecksum(allocatedRace)
-        void raceRepository.upsertSeededRace({
+        await raceRepository.upsertSeededRace({
           raceId,
           raceRef: storedRaceRef,
           seed: selectedSeedStr,
@@ -756,14 +781,65 @@ export function seedPrecomputedRace(
           eventsCount: seededRace!.eventsCount,
         })
       }
-      announceRaceInfo()
+      durablySeededRaceIds.add(raceId)
+      if (!isEconomicModeActive()) announceRaceInfo()
     })
     .catch((e) => {
       log(`[${ts()}][DB][${raceRef}] seed-upsert-error ${e?.message || e}`)
-      announceRaceInfo()
+      if (isEconomicModeActive() && precomputed?.raceId === raceId) {
+        precomputed = null
+        activeRaces.delete(raceId)
+      }
+      throw e
     })
+  seedPersistencePromises.set(raceId, seedPersistence)
+  void seedPersistence.catch(() => {})
 
   return precomputed
+}
+
+export function getPendingPrecomputedRace(): PrecomputedRace | null {
+  // A recovered result remains in the engine module until the next seed
+  // replaces it. Once cleanup has released it from RaceState it must never be
+  // treated as the next cycle's pending race: its durable row is already
+  // finished/archived and cannot legally transition back to running.
+  if (precomputed?.authoritativeFinish) return null
+  return precomputed
+}
+
+/** Await durable seed/outbox creation, then require Financial open acknowledgement. */
+export async function preparePrecomputedRaceForAnnouncement(
+  race: PrecomputedRace,
+): Promise<void> {
+  assertEconomicOperationReady('announce race')
+  const persistencePromise = seedPersistencePromises.get(race.raceId)
+  if (persistencePromise) await persistencePromise
+  if (isEconomicModeActive() && !durablySeededRaceIds.has(race.raceId)) {
+    throw new Error(`Race ${race.raceId} has no durable seed evidence`)
+  }
+  await assertRaceAnnouncementReady(race.raceId)
+  if (announcedRaceIds.has(race.raceId)) return
+  announcedRaceIds.add(race.raceId)
+  RaceWebSocketServer.broadcast({
+    type: 'race:info', raceRef: race.raceRef,
+    horseOrder: race.horses.map((horse) => horse.id),
+    config: sanitizeRaceConfig(race.config), currentTickIndex: -1,
+    bettingOpensAt: race.bettingOpensAt, bettingClosesAt: race.bettingClosesAt,
+    phase: RaceState.getStateMachine().getPhaseAndSecond().phase,
+  }, race.raceId)
+}
+
+/** Persist running state only after Financial has durably frozen betting. */
+export async function preparePrecomputedRaceForStart(
+  race: PrecomputedRace,
+  startTime: Date,
+): Promise<void> {
+  assertEconomicOperationReady('start race')
+  if (!isEconomicModeActive()) return
+  await preparePrecomputedRaceForAnnouncement(race)
+  await assertRaceStartReady(race.raceId)
+  await raceRepository.markRaceStarted(race.raceId, startTime)
+  durablyStartedRaceIds.add(race.raceId)
 }
 
 function buildSeededRace(
@@ -936,6 +1012,7 @@ function installRecoveredPrecomputedRace(race: PrecomputedRace): void {
   RaceState.setCurrentSeed(race.config.seed)
   RaceState.setPrecomputedRace(race)
   clearEngineError()
+  durablySeededRaceIds.add(race.raceId)
 }
 
 /** Clear process-local runtime state before installing reconciled durable state. */
@@ -946,6 +1023,10 @@ export function clearRecoveredRaceRuntime(): void {
   consecutiveTickFailures = 0
   activeRaces.clear()
   completionPromises.clear()
+  seedPersistencePromises.clear()
+  durablySeededRaceIds.clear()
+  announcedRaceIds.clear()
+  durablyStartedRaceIds.clear()
   RaceState.setCurrentRace(null)
   RaceState.setPrecomputedRace(null)
   RaceState.clearCurrentSeed()
@@ -986,6 +1067,8 @@ export function restoreRecoveredRunningRace(
 
   race.startTime = new Date(startTime)
   installRecoveredPrecomputedRace(race)
+  announcedRaceIds.add(race.raceId)
+  durablyStartedRaceIds.add(race.raceId)
   currentRace = {
     raceId: race.raceId,
     horses: race.horses.map((horse) => ({
@@ -1035,6 +1118,8 @@ export function restoreRecoveredResultsRace(
  * - Returns the same PrecomputedRace with startTime stamped.
  */
 export function startPrecomputedRace(startTime = new Date()): PrecomputedRace {
+  requireLeadership('start race')
+  assertEconomicOperationReady('start race')
   const sm = RaceState.getStateMachine()
   // Before starting: must be in "race_starting"
   if (!sm.is('race_starting')) {
@@ -1042,7 +1127,11 @@ export function startPrecomputedRace(startTime = new Date()): PrecomputedRace {
   }
 
   if (!precomputed) {
+    if (isEconomicModeActive()) throw new Error('No durably prepared race is available')
     precomputed = seedPrecomputedRace()
+  }
+  if (isEconomicModeActive() && !durablyStartedRaceIds.has(precomputed.raceId)) {
+    throw new Error(`Race ${precomputed.raceId} cannot start before durable lifecycle close`)
   }
   precomputed.startTime = startTime
   clearEngineError()
@@ -1101,13 +1190,10 @@ export function startPrecomputedRace(startTime = new Date()): PrecomputedRace {
   } catch {
     // non-fatal
   }
-  void raceRepository
-    .markRaceStarted(precomputed.raceId, startTime)
-    .catch((e) =>
-      log(
-        `[${ts()}][DB][${precomputed?.raceRef}] start-update-error ${e?.message || e}`,
-      ),
-    )
+  if (!isEconomicModeActive()) {
+    void raceRepository.markRaceStarted(precomputed.raceId, startTime).catch((e) =>
+      log(`[${ts()}][DB][${precomputed?.raceRef}] start-update-error ${e?.message || e}`))
+  }
   return precomputed
 }
 
@@ -1250,6 +1336,8 @@ function deriveCanonicalFinishOrderFromArtifacts(
  * - Returns the PositionUpdate[] for the current tick.
  */
 export function streamPrecomputedTicks(now = new Date()): PositionUpdate[] {
+  requireLeadership('advance authoritative race tick')
+  assertEconomicOperationReady('advance authoritative race tick')
   const sm = RaceState.getStateMachine()
   // Before broadcasting ticks: must be in "race_running"
   if (!sm.is('race_running')) return []
@@ -1520,6 +1608,8 @@ function validateMotionUnitsAndSemantics(args: {
  * - No Date.now usage; derives endTime from startTime + tick timestamp offset.
  */
 export function streamPrecomputedTickAt(tickIndex: number): PositionUpdate[] {
+  requireLeadership('advance authoritative race tick')
+  assertEconomicOperationReady('advance authoritative race tick')
   if (!precomputed || !currentRace) {
     throw new Error('No active precomputed race')
   }

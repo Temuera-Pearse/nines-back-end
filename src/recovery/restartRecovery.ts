@@ -17,6 +17,9 @@ import {
 import type { PrecomputedRace, RaceConfig } from '../race/raceTypes.js'
 import { isSimulationMode } from '../runtime/simulationMode.js'
 import { logEvent } from '../utils/logEvent.js'
+import { isLeaderElectionEnabled } from '../leader/elector.js'
+import { EconomicDependencyUnavailableError } from '../runtime/economicOperatingProfile.js'
+import { assertRaceReleaseReady } from '../runtime/economicRaceReadiness.js'
 
 type RecoveryRepository = Pick<
   RaceRepository,
@@ -178,6 +181,7 @@ export async function runRestartRecovery(
   options: RestartRecoveryOptions = {},
 ): Promise<RestartRecoveryReport> {
   if (!options.repository && !isRaceDataPersistenceEnabled()) {
+    if (isLeaderElectionEnabled()) clearRecoveredRaceRuntime()
     if (isSimulationMode() && !RaceState.getPrecomputedRace()) {
       regenerateSimulationRace()
     }
@@ -239,9 +243,24 @@ export async function runRestartRecovery(
       })
       if (lifecycleStatus === 'finished') {
         // A crash between completion and cleanup leaves a durable `finished`
-        // row. Archive it through the same guarded transaction before startup
-        // proceeds; the next restart will retry if this process dies here.
-        await repository.markRaceArchived(record.raceId)
+        // row. Never archive its evidence until Financial has acknowledged the
+        // durable result. Keep it as the visible/restorable result so the normal
+        // cleanup path can retry once delivery recovers.
+        try {
+          await assertRaceReleaseReady(record.raceId)
+          await repository.markRaceArchived(record.raceId)
+        } catch (error) {
+          if (!(error instanceof EconomicDependencyUnavailableError)) throw error
+          visibleResult = selectSingleCandidate(
+            visibleResult,
+            candidate,
+            'undelivered completed',
+          )
+          logEvent('restart:result-delivery-pending', {
+            raceRef: race.raceRef,
+            error: error.message,
+          })
+        }
       }
       finalized += 1
       if (lifecycleStatus === 'results_showing') {

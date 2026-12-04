@@ -136,17 +136,32 @@ describe('authenticated race lifecycle contract and delivery', () => {
       async failed(): Promise<void> { this.failures += 1 }
     }
     const repository = new FakeRepository()
+    const failed = vi.fn()
+    const delivered = vi.fn()
     const failing = new RaceLifecycleDeliveryWorker(repository, { deliver: async () => {
       throw new NinesFinancialRaceLifecycleClientError('offline', true, null, 'NETWORK')
-    } }, 1)
+    } }, 1, () => new Date(), { failed })
     await failing.runOnce()
     const restarted = new RaceLifecycleDeliveryWorker(repository, {
       deliver: async () => ack(fixture.validOpen, 'replayed'),
-    }, 1)
+    }, 1, () => new Date(), { delivered })
     await restarted.runOnce()
     expect(repository.failures).toBe(1)
     expect(repository.claimCount).toBe(2)
     expect(repository.deliveredAt).not.toBeNull()
+    expect(failed).toHaveBeenCalledOnce()
+    expect(delivered).toHaveBeenCalledOnce()
+  })
+
+  it('reports durable lifecycle storage failures as unavailable', async () => {
+    const storageFailed = vi.fn()
+    const worker = new RaceLifecycleDeliveryWorker({
+      claim: async () => { throw new Error('outbox database unavailable') },
+      delivered: async () => {}, failed: async () => {},
+    }, { deliver: async () => ack(fixture.validOpen) }, 1, () => new Date(), { storageFailed })
+
+    await expect(worker.runOnce()).rejects.toThrow('outbox database unavailable')
+    expect(storageFailed).toHaveBeenCalledOnce()
   })
 })
 

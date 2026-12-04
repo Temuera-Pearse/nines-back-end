@@ -5,13 +5,17 @@ import {
   start as startEngine,
   stop as stopEngine,
 } from './engineLoop.js'
-import { getLeaderRole } from '../leader/elector.js'
+import {
+  hasValidLeadership,
+  revalidateLeadership,
+} from '../leader/elector.js'
 import { logEvent } from '../utils/logEvent.js'
 import { activeRaces } from './activeRaceMemory.js'
 import {
   recordEngineError,
   recordLifecycleTickDrift,
 } from '../observability/raceAuthoritySignals.js'
+import { revalidateEconomicOperationReady } from '../runtime/economicOperatingProfile.js'
 
 let running = false
 let unsubscribe: null | (() => void) = null
@@ -21,7 +25,7 @@ const CLOCK_ID = 'cycleClock:main'
 
 function shouldDriveLifecycle(): boolean {
   // If leader election is enabled, only the leader drives lifecycle.
-  if (process.env.LEADER_ELECTION === '1') return getLeaderRole() === 'leader'
+  if (process.env.LEADER_ELECTION === '1') return hasValidLeadership()
   // Otherwise default to a single-instance "leader".
   return (process.env.BROADCAST_ROLE || 'leader') === 'leader'
 }
@@ -86,8 +90,10 @@ export function startCycleClock(): void {
       return
     }
     tickInFlight = true
-    reconcileEngine(sm.state)
     try {
+      await revalidateLeadership('lifecycle tick')
+      await revalidateEconomicOperationReady('lifecycle tick')
+      reconcileEngine(sm.state)
       const drift = Date.now() % 1000
       recordLifecycleTickDrift(Math.min(drift, 1000 - drift))
       await sm.tick()

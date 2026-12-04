@@ -154,6 +154,33 @@ describe('PostgreSQL-backed restart recovery', () => {
     expect(repository.finished).toHaveLength(0)
   })
 
+  it('repeats process-restart recovery during a race without duplicating economic events', async () => {
+    const startTime = new Date('2026-10-09T12:00:30.000Z')
+    const repository = new FakeRecoveryRepository([
+      recoverableRecord({
+        status: 'running',
+        startTime,
+        actualStartTime: startTime,
+      }),
+    ])
+    const now = new Date('2026-10-09T12:00:35.125Z')
+
+    const first = await runRestartRecovery({ repository, now })
+    const firstChecksum = RaceState.getPrecomputedRace()?.checksum
+    const second = await runRestartRecovery({ repository, now })
+
+    expect(second).toEqual(first)
+    expect(second.resumedRaceId).toBe(RACE_ID)
+    expect(RaceState.getPrecomputedRace()).toMatchObject({
+      raceId: RACE_ID,
+      checksum: firstChecksum,
+    })
+    expect(activeRaces.get(RACE_ID)?.currentTickIndex).toBe(101)
+    expect(repository.started).toHaveLength(0)
+    expect(repository.finished).toHaveLength(0)
+    expect(repository.archived).toHaveLength(0)
+  })
+
   it('finalizes an overdue race through durable completion persistence', async () => {
     const startTime = new Date('2026-10-09T12:00:30.000Z')
     const repository = new FakeRecoveryRepository([
@@ -219,5 +246,48 @@ describe('PostgreSQL-backed restart recovery', () => {
       repository,
       now: new Date('2026-10-09T12:00:10.000Z'),
     })).rejects.toThrow('checksum mismatch')
+  })
+
+  it('refuses a restart with incomplete lifecycle persistence', async () => {
+    const startTime = new Date('2026-10-09T12:00:30.000Z')
+    const record = recoverableRecord({ status: 'seeded', startTime })
+    record.hasLifecycleClose = false
+
+    await expect(runRestartRecovery({
+      repository: new FakeRecoveryRepository([record]),
+      now: new Date('2026-10-09T12:00:10.000Z'),
+    })).rejects.toThrow('incomplete lifecycle outbox evidence')
+  })
+
+  it('recovers the same race after durable storage returns without duplicate effects', async () => {
+    const startTime = new Date('2026-10-09T12:00:30.000Z')
+    const durable = new FakeRecoveryRepository([
+      recoverableRecord({ status: 'running', startTime, actualStartTime: startTime }),
+    ])
+    let unavailable = true
+    const repository = {
+      started: durable.started,
+      finished: durable.finished,
+      archived: durable.archived,
+      listUnresolvedRaces: async () => {
+        if (unavailable) throw new Error('database unavailable during recovery')
+        return durable.listUnresolvedRaces()
+      },
+      markRaceStarted: durable.markRaceStarted.bind(durable),
+      markRaceFinished: durable.markRaceFinished.bind(durable),
+      markRaceArchived: durable.markRaceArchived.bind(durable),
+    }
+    const now = new Date('2026-10-09T12:00:35.125Z')
+
+    await expect(runRestartRecovery({ repository, now }))
+      .rejects.toThrow('database unavailable during recovery')
+    expect(RaceState.getCurrentRace()).toBeNull()
+
+    unavailable = false
+    const report = await runRestartRecovery({ repository, now })
+    expect(report.resumedRaceId).toBe(RACE_ID)
+    expect(repository.started).toHaveLength(0)
+    expect(repository.finished).toHaveLength(0)
+    expect(repository.archived).toHaveLength(0)
   })
 })

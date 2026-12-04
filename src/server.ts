@@ -10,7 +10,6 @@ import { stop as stopEngine } from './race/engineLoop.js'
 import { startCycleClock, stopCycleClock } from './race/cycleClock.js'
 import raceRoutes from './api/raceRoutes.js'
 import internalRaceAuthorityRoutes from './api/internalRaceAuthorityRoutes.js'
-import raceDataPersistenceAdminRoutes from './api/raceDataPersistenceAdminRoutes.js'
 import { createPublicCorsMiddleware } from './api/publicCors.js'
 import { startRaceAuthorityObservability } from './observability/raceAuthoritySummary.js'
 import {
@@ -18,7 +17,13 @@ import {
   validateCatalogSymmetry,
 } from './race/events/catalog.js'
 import { startEdgeSubscriber } from './broadcast/edgeSubscriber.js'
-import { startLeaderElection } from './leader/elector.js'
+import {
+  isLeaderElectionEnabled,
+  startLeaderElection,
+  stopLeaderElection,
+  type LeaderElector,
+  type LeaderRole,
+} from './leader/elector.js'
 import { rateLimit } from './utils/rateLimit.js'
 import helmet from 'helmet'
 import { closePool, isDatabaseConfigured, verifyPool } from './db/pool.js'
@@ -32,14 +37,70 @@ import { PgRaceLifecycleOutboxRepository, RaceLifecycleDeliveryWorker } from './
 import { NinesFinancialRaceResultClient } from './financial/NinesFinancialRaceResultClient.js'
 import { PgRaceResultOutboxRepository, RaceResultDeliveryWorker } from './financial/raceResultOutbox.js'
 import { createPlayerWagerRouter } from './api/playerWagerRoutes.js'
+import { createInternalAdminRouter } from './api/internalAdminRoutes.js'
 import { NinesFinancialWagerClient } from './financial/NinesFinancialWagerClient.js'
 import { loadNinesFinancialWagerClientOptions } from './financial/ninesFinancialWagerConfig.js'
 import { getPool } from './db/pool.js'
+import {
+  activateEconomicOperatingProfile,
+  recordEconomicDependencyAvailable,
+  recordEconomicDependencyFailure,
+  revalidateEconomicDatabase,
+} from './runtime/economicOperatingProfile.js'
 
 const app = express()
 const PORT = process.env.PORT || 3001
 let raceLifecycleWorker: RaceLifecycleDeliveryWorker | null = null
 let raceResultWorker: RaceResultDeliveryWorker | null = null
+let leaderElector: LeaderElector | null = null
+let authorityGeneration = 0
+let authorityRetryTimer: NodeJS.Timeout | null = null
+
+function stopAuthoritativeServices(): void {
+  authorityGeneration += 1
+  if (authorityRetryTimer) clearTimeout(authorityRetryTimer)
+  authorityRetryTimer = null
+  stopCycleClock()
+  stopEngine()
+  raceLifecycleWorker?.stop()
+  raceResultWorker?.stop()
+}
+
+async function startAuthoritativeServices(elector?: LeaderElector): Promise<void> {
+  const generation = ++authorityGeneration
+  try {
+    await revalidateEconomicDatabase('authority service startup')
+    // Delivery workers must be live while recovery inspects incomplete durable
+    // events; otherwise startup could deadlock waiting for its own outboxes.
+    raceLifecycleWorker?.start()
+    raceResultWorker?.start()
+    await runRestartRecovery()
+    if (generation !== authorityGeneration || elector?.getRole() === 'edge') return
+    startCycleClock()
+  } catch (error) {
+    stopAuthoritativeServices()
+    elector?.revokeLeadership()
+    console.error(`Leader recovery failed closed: ${String(error)}`)
+    if (!elector) {
+      const retryGeneration = authorityGeneration
+      authorityRetryTimer = setTimeout(() => {
+        authorityRetryTimer = null
+        if (retryGeneration === authorityGeneration) {
+          void startAuthoritativeServices()
+        }
+      }, 1_000)
+    }
+  }
+}
+
+function handleLeaderRole(role: LeaderRole, elector: LeaderElector): void {
+  RaceWebSocketServer.setRole(role)
+  if (role === 'edge') {
+    stopAuthoritativeServices()
+    return
+  }
+  void startAuthoritativeServices(elector)
+}
 
 // Middleware
 app.use(express.json())
@@ -56,7 +117,18 @@ app.use(rateLimit({ windowMs: 10000, max: 200 }))
 // Routes
 app.use('/race', raceRoutes)
 app.use('/internal/race-authority', internalRaceAuthorityRoutes)
-app.use('/admin', raceDataPersistenceAdminRoutes)
+if (process.env.NINES_API_ADMIN_BFF_ENABLED === '1') {
+  const environment = process.env.NODE_ENV ?? 'development'
+  if (environment !== 'development' && environment !== 'test' && environment !== 'production') {
+    throw new Error('NODE_ENV must be development, test, or production')
+  }
+  const apiKeyId = process.env.NINES_API_AUTH_KEY_ID?.trim()
+  const apiSecret = process.env.NINES_API_AUTH_HMAC_SECRET?.trim()
+  if (!apiKeyId || !apiSecret || apiSecret.length < 32) {
+    throw new Error('Admin BFF requires NINES_API_AUTH_KEY_ID and NINES_API_AUTH_HMAC_SECRET')
+  }
+  app.use(createInternalAdminRouter({ environment, apiKeyId, apiSecret }))
+}
 
 if (process.env.NINES_API_PLAYER_WAGER_ENABLED === '1') {
   const environment = process.env.NODE_ENV ?? 'development'
@@ -124,16 +196,12 @@ if (isSimulationMode()) {
 
 async function startServer(): Promise<void> {
   try {
-    await verifyPool()
-    // Recovery is a startup barrier: no lifecycle tick or engine tick may run
-    // until every unresolved durable race has been reconciled.
-    await runRestartRecovery()
-
     const environment = process.env.NODE_ENV ?? 'development'
     if (environment !== 'development' && environment !== 'test' && environment !== 'production') {
       throw new Error('NODE_ENV must be development, test, or production')
     }
     const lifecycleConfig = loadRaceLifecycleDeliveryConfig(environment)
+    await activateEconomicOperatingProfile(process.env, verifyPool)
     if (lifecycleConfig.enabled) {
       if (!isDatabaseConfigured() || !lifecycleConfig.baseUrl || !lifecycleConfig.keyId ||
           !lifecycleConfig.secret) {
@@ -147,8 +215,14 @@ async function startServer(): Promise<void> {
           maxAttempts: lifecycleConfig.maxAttempts,
         }),
         lifecycleConfig.pollIntervalMs,
+        () => new Date(),
+        {
+          delivered: () => recordEconomicDependencyAvailable('lifecycle_delivery'),
+          failed: (error) => recordEconomicDependencyFailure('lifecycle_delivery', error),
+          storageAvailable: () => recordEconomicDependencyAvailable('database'),
+          storageFailed: (error) => recordEconomicDependencyFailure('database', error),
+        },
       )
-      raceLifecycleWorker.start()
       raceResultWorker = new RaceResultDeliveryWorker(
         new PgRaceResultOutboxRepository(),
         new NinesFinancialRaceResultClient({
@@ -157,13 +231,29 @@ async function startServer(): Promise<void> {
           maxAttempts: lifecycleConfig.maxAttempts,
         }),
         lifecycleConfig.pollIntervalMs,
+        () => new Date(),
+        {
+          delivered: () => recordEconomicDependencyAvailable('result_delivery'),
+          failed: (error) => recordEconomicDependencyFailure('result_delivery', error),
+          storageAvailable: () => recordEconomicDependencyAvailable('database'),
+          storageFailed: (error) => recordEconomicDependencyFailure('database', error),
+        },
       )
-      raceResultWorker.start()
     }
 
     startWatchdog()
     startRaceAuthorityObservability()
-    startCycleClock()
+    if (isLeaderElectionEnabled()) {
+      leaderElector = await startLeaderElection()
+      leaderElector.on('role', (role: LeaderRole) => {
+        handleLeaderRole(role, leaderElector!)
+      })
+      handleLeaderRole(leaderElector.getRole(), leaderElector)
+    } else {
+      // Recovery is a startup barrier: no lifecycle tick or engine tick may run
+      // until every unresolved durable race has been reconciled.
+      await startAuthoritativeServices()
+    }
   } catch (e) {
     console.error(`Server startup verification failed: ${String(e)}`)
     process.exit(1)
@@ -178,17 +268,6 @@ async function startServer(): Promise<void> {
 
 void startServer()
 
-// Leader election using Redis (optional)
-if (process.env.LEADER_ELECTION === '1') {
-  startLeaderElection()
-    .then((elector) => {
-      const role = elector.getRole()
-      RaceWebSocketServer.setRole(role)
-      elector.on('role', (r) => RaceWebSocketServer.setRole(r))
-    })
-    .catch((e) => console.warn(`Leader election failed to start: ${String(e)}`))
-}
-
 // Graceful shutdown
 process.on('SIGTERM', () => {
   console.log('SIGTERM received, shutting down gracefully')
@@ -198,6 +277,7 @@ process.on('SIGTERM', () => {
   raceLifecycleWorker?.stop()
   raceResultWorker?.stop()
   MasterTimeline.shutdown()
+  void stopLeaderElection()
   server.close(() => {
     void closePool().finally(() => {
       console.log('Server closed')
@@ -214,6 +294,7 @@ process.on('SIGINT', () => {
   raceLifecycleWorker?.stop()
   raceResultWorker?.stop()
   MasterTimeline.shutdown()
+  void stopLeaderElection()
   server.close(() => {
     void closePool().finally(() => {
       console.log('Server closed')

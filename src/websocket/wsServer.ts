@@ -5,7 +5,11 @@ import { engineMetrics } from '../metrics/engineMetrics.js'
 import { getPublicKeyId, isSigningEnabled, signBytes } from '../utils/signer.js'
 import { URL } from 'url'
 import { getBus } from '../broadcast/bus.js'
-import { getLeaderRole } from '../leader/elector.js'
+import {
+  getLeaderRole,
+  hasValidLeadership,
+  isLeaderElectionEnabled,
+} from '../leader/elector.js'
 import { performance } from 'perf_hooks'
 import type { PrecomputedRace, RaceWinnerDeclaredPayload } from '../race/raceTypes.js'
 
@@ -333,7 +337,14 @@ export class RaceWebSocketServer {
     this.role = role
   }
 
-  static broadcast(message: any, internalRaceId?: string): void {
+  static broadcast(
+    message: any,
+    internalRaceId?: string,
+    source: 'authoritative' | 'edge' = 'authoritative',
+  ): void {
+    if (source === 'authoritative' && isLeaderElectionEnabled() && !hasValidLeadership()) {
+      return
+    }
     const broadcastStartedAt = performance.now()
     const type = message?.type ?? 'unknown'
     const raceRef: string | undefined = message?.raceRef
@@ -350,7 +361,7 @@ export class RaceWebSocketServer {
     let tickIndex: number | undefined = undefined
     const nowMs = Date.now()
     const role = this.role || getLeaderRole()
-    const isLeader = role === 'leader'
+    const isLeader = source === 'authoritative' && role === 'leader' && hasValidLeadership()
     if (isLeader && type === 'race:tick' && internalRaceId) {
       const currentSeq = (seqByRace.get(internalRaceId) || 0) + 1
       seqByRace.set(internalRaceId, currentSeq)

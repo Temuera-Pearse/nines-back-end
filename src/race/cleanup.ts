@@ -3,14 +3,21 @@ import { activeRaces } from './activeRaceMemory.js'
 import { RaceState } from './raceState.js'
 import { logEvent } from '../utils/logEvent.js'
 import { getRaceRepository } from '../db/raceRepository.js'
+import { requireLeadership } from '../leader/elector.js'
+import { assertRaceReleaseReady } from '../runtime/economicRaceReadiness.js'
+import { assertEconomicOperationReady } from '../runtime/economicOperatingProfile.js'
 
 const raceRepository = getRaceRepository()
 
 export async function releaseRace(raceId: string): Promise<void> {
+  requireLeadership('archive race')
+  assertEconomicOperationReady('archive race')
   let raceRef: string | null = null
   try {
     const pre = RaceState.getPrecomputedRace()
     raceRef = pre?.raceRef ?? null
+
+    await assertRaceReleaseReady(raceId)
 
     // The database transition is authoritative. Keep process-local recovery
     // state intact until the conditional archival transaction commits.

@@ -4,6 +4,11 @@ import { getPool } from '../db/pool.js'
 import { NinesFinancialRaceResultClientError,
   type NinesFinancialRaceResultClient } from './NinesFinancialRaceResultClient.js'
 import type { NinesRaceResultV1 } from './raceResultContract.js'
+import { revalidateLeadership } from '../leader/elector.js'
+import {
+  assertAuthoritativeFence,
+  recheckAuthoritativeFence,
+} from '../db/authorityFence.js'
 
 export class ImmutableResultEvidenceConflictError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
@@ -37,6 +42,7 @@ export class PgRaceResultOutboxRepository implements RaceResultOutboxRepository 
     const client = await getPool().connect()
     try {
       await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'claim race result delivery')
       const result = await client.query<ResultOutboxRow>(`
         select result.result_id,result.payload,result.payload_hash,result.attempt_count
         from race_result_outbox result
@@ -52,9 +58,14 @@ export class PgRaceResultOutboxRepository implements RaceResultOutboxRepository 
         order by result.available_at asc,result.created_at asc
         for update of result skip locked limit 1`, [now])
       const row = result.rows[0]
-      if (!row) { await client.query('commit'); return null }
+      if (!row) {
+        await recheckAuthoritativeFence(client, fencingToken, 'claim race result delivery')
+        await client.query('commit')
+        return null
+      }
       await client.query(`update race_result_outbox set locked_at=$2,
         attempt_count=attempt_count+1,updated_at=$2 where result_id=$1`, [row.result_id, now])
+      await recheckAuthoritativeFence(client, fencingToken, 'claim race result delivery')
       await client.query('commit')
       return { event: row.payload, payloadHash: row.payload_hash,
         attemptCount: Number(row.attempt_count) + 1 }
@@ -65,20 +76,40 @@ export class PgRaceResultOutboxRepository implements RaceResultOutboxRepository 
   }
 
   async delivered(resultId: string, payloadHash: string, now: Date): Promise<void> {
-    await getPool().query(`update race_result_outbox set delivered_at=$3,locked_at=null,
-      last_error=null,updated_at=$3 where result_id=$1 and payload_hash=$2 and terminal_at is null`,
-    [resultId, payloadHash, now])
+    const client = await getPool().connect()
+    try {
+      await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'commit race result delivery')
+      await client.query(`update race_result_outbox set delivered_at=$3,locked_at=null,
+        last_error=null,updated_at=$3 where result_id=$1 and payload_hash=$2 and terminal_at is null`,
+      [resultId, payloadHash, now])
+      await recheckAuthoritativeFence(client, fencingToken, 'commit race result delivery')
+      await client.query('commit')
+    } catch (error) {
+      await client.query('rollback').catch(() => {})
+      throw error
+    } finally { client.release() }
   }
 
   async failed(resultId: string, payloadHash: string, now: Date, error: string,
     retryable: boolean, attemptCount: number): Promise<void> {
     const delayMs = Math.min(60_000, 500 * (2 ** Math.min(attemptCount - 1, 7)))
-    await getPool().query(`update race_result_outbox set locked_at=null,last_error=$4,
-      terminal_at=case when $5::boolean then null::timestamptz else $3::timestamptz end,
-      available_at=case when $5::boolean then $3::timestamptz+($6::text||' milliseconds')::interval
-                        else available_at end,updated_at=$3
-      where result_id=$1 and payload_hash=$2 and delivered_at is null`,
-    [resultId, payloadHash, now, error.slice(0, 2_000), retryable, delayMs])
+    const client = await getPool().connect()
+    try {
+      await client.query('begin')
+      const fencingToken = await assertAuthoritativeFence(client, 'record race result delivery failure')
+      await client.query(`update race_result_outbox set locked_at=null,last_error=$4,
+        terminal_at=case when $5::boolean then null::timestamptz else $3::timestamptz end,
+        available_at=case when $5::boolean then $3::timestamptz+($6::text||' milliseconds')::interval
+                          else available_at end,updated_at=$3
+        where result_id=$1 and payload_hash=$2 and delivered_at is null`,
+      [resultId, payloadHash, now, error.slice(0, 2_000), retryable, delayMs])
+      await recheckAuthoritativeFence(client, fencingToken, 'record race result delivery failure')
+      await client.query('commit')
+    } catch (nextError) {
+      await client.query('rollback').catch(() => {})
+      throw nextError
+    } finally { client.release() }
   }
 }
 
@@ -91,19 +122,42 @@ export class RaceResultDeliveryWorker {
     private readonly client: Pick<NinesFinancialRaceResultClient, 'deliver'>,
     private readonly pollIntervalMs: number,
     private readonly clock: () => Date = () => new Date(),
+    private readonly health: Readonly<{
+      delivered?: () => void
+      failed?: (error: unknown) => void
+      storageAvailable?: () => void
+      storageFailed?: (error: unknown) => void
+    }> = {},
   ) {}
 
   async runOnce(): Promise<boolean> {
-    const claimed = await this.repository.claim(this.clock())
+    let claimed: ClaimedRaceResult | null
+    try {
+      await revalidateLeadership('claim race result delivery')
+      claimed = await this.repository.claim(this.clock())
+      this.health.storageAvailable?.()
+    } catch (error) {
+      this.health.storageFailed?.(error)
+      throw error
+    }
     if (!claimed) return false
     try {
+      await revalidateLeadership('deliver race result')
       await this.client.deliver(claimed.event)
+      await revalidateLeadership('commit race result delivery')
       await this.repository.delivered(claimed.event.resultId, claimed.payloadHash, this.clock())
+      this.health.delivered?.()
     } catch (error) {
+      this.health.failed?.(error)
       const retryable = error instanceof NinesFinancialRaceResultClientError ? error.retryable : true
       const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
-      await this.repository.failed(claimed.event.resultId, claimed.payloadHash, this.clock(), message,
-        retryable, claimed.attemptCount)
+      try {
+        await revalidateLeadership('record race result delivery failure')
+        await this.repository.failed(claimed.event.resultId, claimed.payloadHash, this.clock(), message,
+          retryable, claimed.attemptCount)
+      } catch {
+        // A new leader will recover the still-locked row after its lock timeout.
+      }
     }
     return true
   }

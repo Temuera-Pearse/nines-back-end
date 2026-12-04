@@ -1,5 +1,6 @@
 import { logEvent } from '../utils/logEvent.js'
 import { isSimulationMode } from '../runtime/simulationMode.js'
+import { isEconomicModeActive } from '../runtime/economicOperatingProfile.js'
 
 export type RaceDataPersistencePolicy = Readonly<{
   enabled: boolean
@@ -67,6 +68,9 @@ export function setRaceDataPersistenceEnabled(input: {
   reason?: string | null
   updatedBy?: string | null
 }): RaceDataPersistencePolicy {
+  if (isEconomicModeActive() && !input.enabled) {
+    throw new Error('Durable race persistence cannot be disabled while economic mode is active')
+  }
   const before = getRaceDataPersistencePolicy()
   const updatedAt = new Date().toISOString()
   runtimeOverride = {

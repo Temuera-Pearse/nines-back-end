@@ -1,7 +1,13 @@
 import { Pool } from 'pg'
 import { isRaceDataPersistenceEnabled } from '../persistence/raceDataPersistencePolicy.js'
+import { recordEconomicDependencyFailure } from '../runtime/economicOperatingProfile.js'
 
 let pool: Pool | null = null
+
+function handleDatabaseError(error: Error): void {
+  recordEconomicDependencyFailure('database', error)
+  process.stderr.write(`[database_pool_error] ${error.message}\n`)
+}
 
 export function isDatabaseConfigured(): boolean {
   if (!isRaceDataPersistenceEnabled()) return false
@@ -15,6 +21,11 @@ export function initPool(): Pool | null {
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
   })
+  // Treat both idle-pool and checked-out-client errors as economic uncertainty.
+  // Keeping a listener on each physical client prevents EventEmitter from
+  // terminating the process while revalidation waits for PostgreSQL to return.
+  pool.on('error', handleDatabaseError)
+  pool.on('connect', (client) => client.on('error', handleDatabaseError))
   return pool
 }
 

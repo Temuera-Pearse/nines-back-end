@@ -122,12 +122,26 @@ describe('authenticated authoritative race result contract and delivery', () => 
       async failed():Promise<void>{this.failures+=1}
     }
     const repository=new FakeRepository()
+    const failed=vi.fn();const delivered=vi.fn()
     await new RaceResultDeliveryWorker(repository,{deliver:async()=>{
-      throw new NinesFinancialRaceResultClientError('offline',true,null,'NETWORK')}},1).runOnce()
-    await new RaceResultDeliveryWorker(repository,{deliver:async()=>ack(fixture.validResult!,'replayed')},1)
-      .runOnce()
+      throw new NinesFinancialRaceResultClientError('offline',true,null,'NETWORK')}},1,
+      ()=>new Date(),{failed}).runOnce()
+    await new RaceResultDeliveryWorker(repository,
+      {deliver:async()=>ack(fixture.validResult!,'replayed')},1,
+      ()=>new Date(),{delivered}).runOnce()
     expect(repository.failures).toBe(1);expect(repository.claimCount).toBe(2)
     expect(repository.deliveredAt).not.toBeNull()
+    expect(failed).toHaveBeenCalledOnce();expect(delivered).toHaveBeenCalledOnce()
+  })
+
+  it('reports durable result storage failures as unavailable',async()=>{
+    const storageFailed=vi.fn()
+    const worker=new RaceResultDeliveryWorker({
+      claim:async()=>{throw new Error('result outbox database unavailable')},
+      delivered:async()=>{},failed:async()=>{},
+    },{deliver:async()=>ack(fixture.validResult!)},1,()=>new Date(),{storageFailed})
+    await expect(worker.runOnce()).rejects.toThrow('result outbox database unavailable')
+    expect(storageFailed).toHaveBeenCalledOnce()
   })
 
   it('terminalizes immutable Financial evidence conflicts',async()=>{
